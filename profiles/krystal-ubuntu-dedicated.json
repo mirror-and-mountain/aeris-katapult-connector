@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "pool_mode": "dedicated-site",
+  "system_disk_gb": 160,
+  "worker": {
+    "api_port": 8443,
+    "site_cpu_millis": 4000,
+    "site_memory_mb": 8192,
+    "site_disk_mb": 100000
+  }
+}

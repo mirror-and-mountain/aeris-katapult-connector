@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "pool_mode": "shared",
+  "system_disk_gb": 80,
+  "worker": {
+    "api_port": 8443,
+    "site_cpu_millis": 2000,
+    "site_memory_mb": 4096,
+    "site_disk_mb": 40000
+  }
+}

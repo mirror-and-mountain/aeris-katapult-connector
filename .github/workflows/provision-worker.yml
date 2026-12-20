@@ -1,0 +1,126 @@
+name: Prepare Katapult worker deployment
+run-name: Aeris ${{ inputs.request_id }} / pool ${{ inputs.pool_id }}
+'on':
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: GitHub environment containing operator Variables and Secrets
+        type: environment
+        required: true
+      profile:
+        type: string
+        default: krystal-ubuntu-shared
+      profile_json:
+        description: Non-secret profile snapshot from Aeris, for preview and preflight only
+        type: string
+        required: false
+      package_id:
+        description: Provider package permalink from Aeris
+        type: string
+        required: false
+      pool_mode:
+        description: Expected isolation mode
+        type: choice
+        options: [shared, dedicated-site, dedicated-organization]
+        required: true
+      request_id:
+        description: Aeris provisioning request ID
+        type: string
+        required: true
+      pool_id:
+        description: Target Aeris pool
+        type: string
+        required: true
+      private_address:
+        description: Reserved private IPv4 address including prefix
+        type: string
+        required: true
+      preflight:
+        description: Also check existing cloud resources (read-only)
+        type: boolean
+        default: false
+permissions:
+  contents: read
+concurrency:
+  group: katapult-${{ inputs.environment }}-${{ inputs.request_id }}
+  cancel-in-progress: false
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    environment: ${{ inputs.environment }}
+    timeout-minutes: 10
+    env:
+      PYTHONPATH: ${{ github.workspace }}/.helper/src
+      AERIS_URL: ${{ vars.AERIS_URL }}
+      KATAPULT_ORGANIZATION_ID: ${{ vars.KATAPULT_ORGANIZATION_ID }}
+      KATAPULT_DATA_CENTER_ID: ${{ vars.KATAPULT_DATA_CENTER_ID }}
+      KATAPULT_VIRTUAL_NETWORK_ID: ${{ vars.KATAPULT_VIRTUAL_NETWORK_ID }}
+      KATAPULT_SECURITY_GROUP_IDS: ${{ vars.KATAPULT_SECURITY_GROUP_IDS }}
+      KATAPULT_UBUNTU_TEMPLATE: ${{ vars.KATAPULT_UBUNTU_TEMPLATE }}
+      KATAPULT_UBUNTU_VERSION: ${{ vars.KATAPULT_UBUNTU_VERSION }}
+      KATAPULT_SSH_KEY_ID: ${{ vars.KATAPULT_SSH_KEY_ID }}
+      POOL_MODE: ${{ inputs.pool_mode }}
+      KATAPULT_PACKAGE: ${{ inputs.package_id || vars.KATAPULT_PACKAGE }}
+      AERIS_PRIVATE_SUBNET: ${{ vars.AERIS_PRIVATE_SUBNET }}
+      AERIS_PRIVATE_GATEWAY: ${{ vars.AERIS_PRIVATE_GATEWAY }}
+      AERIS_PRIVATE_DNS: ${{ vars.AERIS_PRIVATE_DNS }}
+      AERIS_MANAGEMENT_CIDR: ${{ vars.AERIS_MANAGEMENT_CIDR }}
+      AERIS_PROTECTED_SUBNETS: ${{ vars.AERIS_PROTECTED_SUBNETS }}
+      AERIS_SITE_ID_START: ${{ vars.AERIS_SITE_ID_START }}
+      AERIS_SITE_ID_END: ${{ vars.AERIS_SITE_ID_END }}
+      AERIS_WORKER_VERSION: ${{ vars.AERIS_WORKER_VERSION }}
+      AERIS_RUNTIME_VERSION: ${{ vars.AERIS_RUNTIME_VERSION }}
+      AERIS_RUNTIME_REFERENCE: ${{ vars.AERIS_RUNTIME_REFERENCE }}
+      PROFILE: ${{ inputs.profile }}
+      PROFILE_JSON: ${{ inputs.profile_json }}
+      REQUEST_ID: ${{ inputs.request_id }}
+      POOL_ID: ${{ inputs.pool_id }}
+      PRIVATE_ADDRESS: ${{ inputs.private_address }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Require a reviewed helper repository/ref
+        env:
+          HELPER_REPOSITORY: ${{ vars.AERIS_HELPER_REPOSITORY }}
+          HELPER_REF: ${{ vars.AERIS_HELPER_REF }}
+        run: |
+          test -n "$HELPER_REPOSITORY" || { echo "Set AERIS_HELPER_REPOSITORY" >&2; exit 1; }
+          [[ "$HELPER_REF" =~ ^[a-fA-F0-9]{40}$ ]] || { echo "Pin AERIS_HELPER_REF to a full SHA" >&2; exit 1; }
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ vars.AERIS_HELPER_REPOSITORY }}
+          ref: ${{ vars.AERIS_HELPER_REF }}
+          path: .helper
+          token: ${{ secrets.AERIS_HELPER_TOKEN || github.token }}
+          persist-credentials: false
+      - name: Test both projects
+        run: |
+          python3 -m unittest discover -s .helper/tests -v
+          python3 -m unittest discover -s tests -v
+      - name: Render private worker deployment
+        run: |
+          python3 scripts/connector.py render --profile="$PROFILE" --profile-json="$PROFILE_JSON" --pool-mode="$POOL_MODE" \
+            --request-id="$REQUEST_ID" --pool-id="$POOL_ID" --private-address="$PRIVATE_ADDRESS"
+      - uses: ./.helper
+        with:
+          command: validate
+          request: out/request.json
+      - name: Verify existing infrastructure (read-only)
+        if: ${{ inputs.preflight }}
+        env:
+          KATAPULT_API_TOKEN: ${{ secrets.KATAPULT_API_TOKEN }}
+        run: |
+          python3 scripts/connector.py preflight --profile="$PROFILE" --profile-json="$PROFILE_JSON" --pool-mode="$POOL_MODE" \
+            --request-id="$REQUEST_ID" --pool-id="$POOL_ID" --private-address="$PRIVATE_ADDRESS"
+      - name: Save non-secret deployment preview
+        uses: actions/upload-artifact@v4
+        with:
+          name: worker-preview-${{ inputs.request_id }}
+          path: |
+            out/request.json
+            out/plan.json
+            out/vm-spec.xml
+            out/infrastructure-event.json
+          retention-days: 1
+          if-no-files-found: error
