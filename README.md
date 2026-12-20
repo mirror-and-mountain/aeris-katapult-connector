@@ -107,6 +107,12 @@ connector template and create a GitHub Environment containing these **Variables*
 | `AERIS_HELPER_REPOSITORY` | Published shared helper `owner/repository` |
 | `AERIS_HELPER_REF` | Full 40-character SHA of a reviewed helper commit |
 
+To connect the copy to Aeris, install the operator's Aeris GitHub App on the
+repository (Actions: read and write), then add it under **Settings > Integrations
+> GitHub > Provisioning connectors** in Aeris and choose **Check access**. The
+repository can stay private: Aeris requests a token scoped to that one repository
+on each dispatch.
+
 The workflow requires the helper repository/ref explicitly: it does not assume
 the currently local helper has already been published. The recommended helper
 repository is public. For a private (customised) helper, add the **Secret**
