@@ -79,6 +79,16 @@ python3 -m aeris_provisioning_helper report --event out/infrastructure-event.jso
 The final command is a **preview**, printing `"sent": false` without contacting
 Aeris. Do not send fabricated demo events to a real portal.
 
+## Versions
+
+Each major version has a long-lived branch, such as `1.x`. Fixes and compatible
+changes land there, and release tags such as `v1.0.0` mark exact versions.
+
+In Aeris, set the connector's **Branch or tag** to the version branch to receive
+compatible fixes (for example `1.x`), or to a release tag to pin an exact version.
+Use the matching helper version for `AERIS_HELPER_REF`. Limit the GitHub
+environment's deployment branches and tags to the refs you use.
+
 ## GitHub configuration
 
 After the connector and helper are published, create a private copy of the
@@ -105,7 +115,7 @@ connector template and create a GitHub Environment containing these **Variables*
 | `AERIS_RUNTIME_VERSION` | Approved explicit runtime release tag |
 | `AERIS_RUNTIME_REFERENCE` | Approved immutable Aeris runtime reference with SHA256 digest |
 | `AERIS_HELPER_REPOSITORY` | Published shared helper `owner/repository` |
-| `AERIS_HELPER_REF` | Full 40-character SHA of a reviewed helper commit |
+| `AERIS_HELPER_REF` | Helper version branch (e.g. `1.x`), release tag (e.g. `v1.0.0`) or full commit SHA |
 
 To connect the copy to Aeris, install the operator's Aeris GitHub App on the
 repository (Actions: read and write), then add it under **Settings > Integrations
@@ -117,11 +127,13 @@ The workflow requires the helper repository/ref explicitly: it does not assume
 the currently local helper has already been published. The recommended helper
 repository is public. For a private (customised) helper, add the **Secret**
 `AERIS_HELPER_TOKEN`: a fine-grained token or GitHub App installation token with
-read-only `contents` access to that helper repository only. Prefer immutable refs;
-do not track a floating branch.
+read-only `contents` access to that helper repository only. Use the helper's
+version branch matching this connector (e.g. `1.x`) to receive compatible fixes,
+or a release tag or commit SHA to pin an exact version. Each run records the
+helper commit it used in the job summary.
 
 [Tests](.github/workflows/tests.yml) run on every push and pull request against the
-same helper Variables, falling back to the public helper's `main` branch when unset.
+same helper Variables, falling back to the public helper's `1.x` branch when unset.
 
 For the optional provider preflight, configure the **Secret**
 `KATAPULT_API_TOKEN`. Use an organization-scoped token with

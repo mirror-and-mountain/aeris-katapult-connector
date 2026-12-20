@@ -10,7 +10,7 @@ jobs:
     timeout-minutes: 5
     env:
       HELPER_REPOSITORY: ${{ vars.AERIS_HELPER_REPOSITORY || 'mirror-and-mountain/aeris-provisioning-helper' }}
-      HELPER_REF: ${{ vars.AERIS_HELPER_REF || 'main' }}
+      HELPER_REF: ${{ vars.AERIS_HELPER_REF || '1.x' }}
     steps:
       - uses: actions/checkout@v4
         with:
