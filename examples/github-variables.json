@@ -13,8 +13,8 @@
   "AERIS_PRIVATE_DNS": "10.42.0.2",
   "AERIS_MANAGEMENT_CIDR": "10.42.0.0/24",
   "AERIS_PROTECTED_SUBNETS": "[\"10.42.0.0/24\"]",
-  "AERIS_SITE_ID_START": "100000",
-  "AERIS_SITE_ID_END": "165535",
+  "AERIS_SITE_ID_START": "1000000",
+  "AERIS_SITE_ID_END": "1065535",
   "AERIS_WORKER_VERSION": "v1.0.0",
   "AERIS_RUNTIME_VERSION": "v1.0.0",
   "AERIS_RUNTIME_REFERENCE": "ghcr.io/mirror-and-mountain/aeris-worker-release@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"

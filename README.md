@@ -110,7 +110,7 @@ connector template and create a GitHub Environment containing these **Variables*
 | `AERIS_PRIVATE_SUBNET` | Canonical RFC1918 IPv4 guest subnet, e.g. `10.42.0.0/24` |
 | `AERIS_MANAGEMENT_CIDR` | Private source CIDR permitted to manage worker APIs |
 | `AERIS_PROTECTED_SUBNETS` | JSON array of every non-public routed IPv4 subnet, including the worker and management networks |
-| `AERIS_SITE_ID_START` / `AERIS_SITE_ID_END` | Dedicated inclusive host UID/GID range for worker environments; 100000 or higher, at most 65536 IDs |
+| `AERIS_SITE_ID_START` / `AERIS_SITE_ID_END` | Dedicated inclusive host UID/GID range for worker environments; 100000 or higher, at most 65536 IDs. Use `1000000`/`1065535`: it avoids Ubuntu's default `/etc/subuid` ranges, which start at 100000 |
 | `AERIS_WORKER_VERSION` | Approved explicit worker release tag |
 | `AERIS_RUNTIME_VERSION` | Approved explicit runtime release tag |
 | `AERIS_RUNTIME_REFERENCE` | Approved immutable Aeris runtime reference with SHA256 digest |

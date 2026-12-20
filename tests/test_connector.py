@@ -127,8 +127,8 @@ class ConnectorTest(unittest.TestCase):
         compile(downloader, "<bootstrap-downloader>", "exec")
         self.assertIn("--network-uplinks", bootstrap)
         self.assertIn("--network-protected-subnets 10.42.0.0/24", bootstrap)
-        self.assertIn("--site-id-start 100000", bootstrap)
-        self.assertIn("--site-id-end 165535", bootstrap)
+        self.assertIn("--site-id-start 1000000", bootstrap)
+        self.assertIn("--site-id-end 1065535", bootstrap)
         with tempfile.TemporaryDirectory() as directory:
             with self.assertRaisesRegex(ContractError, "cannot be written"):
                 connector.write_outputs(plan, Path(directory) / "preview", None)
