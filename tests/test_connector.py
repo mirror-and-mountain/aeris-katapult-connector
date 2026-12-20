@@ -25,11 +25,71 @@ class FakeTransport:
 
     def request(self, method, url, token, body=None):
         self.calls.append((method, url, body))
-        return self.responses.pop(0)
+        response = self.responses.pop(0)
+        if isinstance(response, Exception):
+            raise response
+        return response
 
 
 def listing(resource, rows, page=1, total_pages=1):
     return {resource: rows, "pagination": {"current_page": page, "total_pages": total_pages, "per_page": 100}}
+
+
+class FakeProvider:
+    def __init__(self, build_response=None, create_response=None):
+        self.token = "synthetic-katapult-token-" + "x" * 40
+        self.transport = FakeTransport([create_response or {}])
+        self.build_response = build_response or {}
+        self.verify_calls = 0
+        self.find_calls = 0
+        self.availability_calls = 0
+        self.get_calls = []
+        self.existing_vm = None
+
+    def verify(self, profile):
+        self.verify_calls += 1
+        return {"verified": True}
+
+    def find_existing_vm(self, request):
+        self.find_calls += 1
+        return self.existing_vm
+
+    def ensure_vm_address_available(self, request):
+        self.availability_calls += 1
+
+    def get(self, path, query):
+        self.get_calls.append((path, query))
+        return self.build_response
+
+
+class FakeAeris:
+    def __init__(self, credential):
+        self.credential = credential
+        self.events = {}
+        self.reported = []
+        self.policy_calls = 0
+        self.bootstrap_calls = 0
+
+    def event(self, event_id):
+        return self.events.get(event_id)
+
+    def installation_policy(self, request):
+        self.policy_calls += 1
+        return {"request_id": request["request_id"]}
+
+    def bootstrap_token(self, request):
+        self.bootstrap_calls += 1
+        return self.credential
+
+    def report(self, event):
+        self.reported.append(event)
+        self.events[event["event_id"]] = event
+        return {"accepted": True, "event_id": event["event_id"]}
+
+    def inspect(self, event):
+        if self.events.get(event["event_id"]) != event:
+            raise ProvisioningError("event not confirmed")
+        return {"accepted": True, "event": event}
 
 
 class ConnectorTest(unittest.TestCase):
@@ -67,6 +127,8 @@ class ConnectorTest(unittest.TestCase):
             ("AERIS_PROTECTED_SUBNETS", '["10.42.0.0/25"]'),
             ("AERIS_SITE_ID_START", "99999"),
             ("AERIS_SITE_ID_END", "165536"),
+            ("AERIS_ALLOW_PROVISIONING", "yes"),
+            ("AERIS_GVISOR_RELEASE", "latest"),
             ("AERIS_URL", "https://user:secret@aeris.example.test"),
         ]:
             with self.subTest(name=name), self.assertRaises(ContractError):
@@ -83,6 +145,26 @@ class ConnectorTest(unittest.TestCase):
                 self.request(dict(self.profile, **{key: value}))
         with self.assertRaises(ContractError):
             connector.request_terms(self.profile, connector.PROFILES[0], self.config, "request", 7, "10.43.0.20/24")
+
+    def test_portal_release_snapshot_overrides_connector_defaults(self):
+        release = {
+            "worker_version": "v1.0.1",
+            "runtime_version": "v1.0.2",
+            "runtime_reference": "ghcr.io/mirror-and-mountain/aeris-worker-release@sha256:" + "b" * 64,
+        }
+        portal_config = dict(self.config, AERIS_WORKER_VERSION="", AERIS_RUNTIME_VERSION="",
+                             AERIS_RUNTIME_REFERENCE="")
+        request = connector.request_terms(dict(self.profile, releases=release), connector.PROFILES[0],
+                                          portal_config, "request-001", 7, "10.42.0.20/24")
+        self.assertEqual(request["worker"]["version"], "v1.0.1")
+        self.assertEqual(request["worker"]["runtime_version"], "v1.0.2")
+        self.assertEqual(request["worker"]["runtime_reference"], release["runtime_reference"])
+        with self.assertRaises(ContractError):
+            connector.request_terms(dict(self.profile, releases=dict(release, unexpected=True)),
+                                    connector.PROFILES[0], self.config, "request-001", 7, "10.42.0.20/24")
+        with self.assertRaisesRegex(ContractError, "portal profile"):
+            connector.request_terms(self.profile, connector.PROFILES[0], portal_config,
+                                    "request-001", 7, "10.42.0.20/24")
 
     def test_vm_spec_references_existing_network_groups_at_creation_without_public_allocation(self):
         plan = connector.deployment_plan(self.profile, self.config, self.request())
@@ -103,6 +185,8 @@ class ConnectorTest(unittest.TestCase):
         self.assertEqual(xml.findtext("AuthorizedKeys/SSHKeys/SSHKey"), "sshkey_DEMO_ONLY")
         self.assertNotIn("cloud_init", plan["create"]["body"])
         self.assertIs(plan["live_deployment_enabled"], False)
+        self.assertIn("requirements", plan)
+        self.assertNotIn("blocked_until", plan)
         self.assertTrue(plan["create"]["url"].endswith("/build_from_spec"))
         self.assertEqual(set(plan["create"]["body"]), {"organization", "xml", "annotations"})
 
@@ -116,6 +200,7 @@ class ConnectorTest(unittest.TestCase):
         }
         plan = connector.deployment_plan(self.profile, self.config, request, credential)
         self.assertIs(plan["contains_bootstrap_credential"], True)
+        self.assertIs(plan["live_deployment_enabled"], True)
         xml = ET.fromstring(plan["create"]["body"]["xml"])
         cloud = json.loads(xml.findtext("CloudInit/UserData").split("\n", 1)[1])
         self.assertEqual(cloud["runcmd"], [["/usr/local/sbin/aeris-bootstrap.sh"]])
@@ -129,6 +214,12 @@ class ConnectorTest(unittest.TestCase):
         self.assertIn("--network-protected-subnets 10.42.0.0/24", bootstrap)
         self.assertIn("--site-id-start 1000000", bootstrap)
         self.assertIn("--site-id-end 1065535", bootstrap)
+        self.assertIn("export HOME=/root", bootstrap)
+        self.assertIn("apt-get install -y --no-install-recommends", bootstrap)
+        self.assertIn("docker.io docker-compose-v2 nftables python3 tar git golang-go", bootstrap)
+        self.assertIn("20251208.0", bootstrap)
+        self.assertIn("sha512sum --check runsc.sha512", bootstrap)
+        self.assertIn('cd "$work"\n"$work/install.sh"', bootstrap)
         with tempfile.TemporaryDirectory() as directory:
             with self.assertRaisesRegex(ContractError, "cannot be written"):
                 connector.write_outputs(plan, Path(directory) / "preview", None)
@@ -164,6 +255,101 @@ class ConnectorTest(unittest.TestCase):
         self.assertIn("audience=aeris-provisioning%3A" + request["request_id"], transport.calls[0][1])
         self.assertEqual(transport.calls[1][0], "POST")
         self.assertTrue(transport.calls[1][1].endswith("/bootstrap-token"))
+
+    def test_live_provisioning_reports_creation_only_after_build_completion(self):
+        request = self.request()
+        credential = {
+            "contract_version": 1, "request_id": request["request_id"],
+            "bootstrap_token": "a" * 64,
+            "expires_at": (datetime.now(timezone.utc) + timedelta(minutes=20)).isoformat(),
+            "bundle_url": self.config["AERIS_URL"] + "/api/v1/infrastructure/provisioning/worker-bundle",
+        }
+        config = dict(self.config, AERIS_ALLOW_PROVISIONING="true")
+        server = {"id": "vm_001", "hostname": connector.worker_hostname(request["request_id"])}
+        provider = FakeProvider(
+            build_response={"virtual_machine_build": {
+                "id": "build_001", "state": "complete", "virtual_machine": server,
+            }},
+            create_response={"virtual_machine_build": {"id": "build_001", "state": "pending"},
+                             "task": {"id": "task_001"}},
+        )
+        aeris = FakeAeris(credential)
+
+        result = connector.provision_worker(self.profile, config, request, provider, aeris, sleep=lambda _: None)
+
+        self.assertEqual(result["provider_server_id"], "vm_001")
+        self.assertEqual(result["provider_build_id"], "build_001")
+        self.assertFalse(result["reconciled"])
+        self.assertEqual([event["phase"] for event in aeris.reported],
+                         ["requested", "infrastructure_created"])
+        self.assertEqual(provider.transport.calls[0][0], "POST")
+        self.assertEqual(provider.get_calls[0][1], {"virtual_machine_build[id]": "build_001"})
+
+    def test_ambiguous_create_is_reported_uncertain_and_never_retried(self):
+        request = self.request()
+        credential = {
+            "contract_version": 1, "request_id": request["request_id"],
+            "bootstrap_token": "a" * 64,
+            "expires_at": (datetime.now(timezone.utc) + timedelta(minutes=20)).isoformat(),
+            "bundle_url": self.config["AERIS_URL"] + "/api/v1/infrastructure/provisioning/worker-bundle",
+        }
+        provider = FakeProvider(create_response=ProvisioningError("response lost"))
+        aeris = FakeAeris(credential)
+
+        with self.assertRaisesRegex(ProvisioningError, "response lost"):
+            connector.provision_worker(self.profile, dict(self.config, AERIS_ALLOW_PROVISIONING="true"),
+                                       request, provider, aeris)
+
+        self.assertEqual([event["phase"] for event in aeris.reported], ["requested", "uncertain"])
+        self.assertEqual(aeris.reported[-1]["error_code"], "create_unconfirmed")
+        self.assertEqual(len(provider.transport.calls), 1)
+
+    def test_rerun_after_request_marker_fails_closed_when_server_is_not_visible(self):
+        request = self.request()
+        credential = {"unused": True}
+        provider = FakeProvider()
+        aeris = FakeAeris(credential)
+        requested = connector.make_event(request, "requested", "katapult")
+        aeris.events[requested["event_id"]] = requested
+
+        with self.assertRaisesRegex(ProvisioningError, "inspect Katapult"):
+            connector.provision_worker(self.profile, dict(self.config, AERIS_ALLOW_PROVISIONING="true"),
+                                       request, provider, aeris)
+
+        self.assertEqual([event["phase"] for event in aeris.reported], ["uncertain"])
+        self.assertEqual(provider.transport.calls, [])
+
+    def test_rerun_reconciles_annotated_server_without_submitting_create(self):
+        request = self.request()
+        provider = FakeProvider()
+        provider.existing_vm = {"id": "vm_001", "hostname": connector.worker_hostname(request["request_id"])}
+        aeris = FakeAeris({"unused": True})
+        requested = connector.make_event(request, "requested", "katapult")
+        aeris.events[requested["event_id"]] = requested
+
+        result = connector.provision_worker(self.profile, dict(self.config, AERIS_ALLOW_PROVISIONING="true"),
+                                            request, provider, aeris)
+
+        self.assertTrue(result["reconciled"])
+        self.assertEqual(result["provider_server_id"], "vm_001")
+        self.assertEqual([event["phase"] for event in aeris.reported], ["infrastructure_created"])
+        self.assertEqual(provider.transport.calls, [])
+
+    def test_existing_created_event_and_safety_gate_prevent_provider_calls(self):
+        request = self.request()
+        provider = FakeProvider()
+        aeris = FakeAeris({"unused": True})
+        created = connector.make_event(request, "infrastructure_created", "katapult", "vm_001", "build_001")
+        aeris.events[created["event_id"]] = created
+        result = connector.provision_worker(self.profile, dict(self.config, AERIS_ALLOW_PROVISIONING="true"),
+                                            request, provider, aeris)
+        self.assertTrue(result["reconciled"])
+        self.assertEqual(provider.verify_calls, 0)
+
+        disabled = FakeProvider()
+        with self.assertRaisesRegex(ContractError, "AERIS_ALLOW_PROVISIONING=true"):
+            connector.provision_worker(self.profile, self.config, request, disabled, aeris)
+        self.assertEqual(disabled.verify_calls, 0)
 
     def test_xml_escapes_operator_template_and_package_values(self):
         config = dict(self.config, KATAPULT_PACKAGE="package&one", KATAPULT_UBUNTU_TEMPLATE="template<one>")
@@ -257,6 +443,28 @@ class ConnectorTest(unittest.TestCase):
             self.assertIsNone(body)
         self.assertEqual(parse_qs(urlsplit(transport.calls[0][1]).query)["organization[id]"],
                          [self.config["KATAPULT_ORGANIZATION_ID"]])
+
+    def test_existing_request_lookup_and_address_conflicts_are_read_only(self):
+        request = self.request()
+        token = "synthetic-test-token-" + "x" * 40
+        matching = {"id": "vm_001", "hostname": connector.worker_hostname(request["request_id"])}
+        transport = FakeTransport([listing("virtual_machines", [matching])])
+        provider = connector.Preflight(self.config, token, transport)
+        self.assertEqual(provider.find_existing_vm(request), matching)
+        self.assertIn("annotations%5B%5D%5Bkey%5D=aeris.request_id", transport.calls[0][1])
+        self.assertIn("annotations%5B%5D%5Bvalue%5D=request-001", transport.calls[0][1])
+
+        used_address = {"id": "vm_002", "hostname": "another-worker",
+                        "ip_addresses": [{"address": "10.42.0.20"}]}
+        provider = connector.Preflight(self.config, token, FakeTransport([listing("virtual_machines", [used_address])]))
+        with self.assertRaisesRegex(ProvisioningError, "already assigned"):
+            provider.ensure_vm_address_available(request)
+
+        used_hostname = {"id": "vm_003", "hostname": connector.worker_hostname(request["request_id"]),
+                         "ip_addresses": []}
+        provider = connector.Preflight(self.config, token, FakeTransport([listing("virtual_machines", [used_hostname])]))
+        with self.assertRaisesRegex(ProvisioningError, "worker hostname"):
+            provider.ensure_vm_address_available(request)
 
     def test_preflight_fails_closed_for_wrong_location_missing_membership_or_open_group(self):
         responses = self.preflight_responses()

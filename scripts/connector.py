@@ -8,6 +8,7 @@ import os
 import re
 import shlex
 import sys
+import time
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from pathlib import Path
@@ -24,6 +25,9 @@ from test_vm import provision
 
 ROOT = Path(__file__).resolve().parents[1]
 API = "https://api.katapult.io/core/v1"
+DEFAULT_GVISOR_RELEASE = "20251208.0"
+PROVISION_BUILD_TIMEOUT_SECONDS = 2100
+PROVISION_POLL_INTERVAL_SECONDS = 10
 PROFILES = ("krystal-ubuntu-shared", "krystal-ubuntu-dedicated", "krystal-ubuntu-organization")
 REQUIRED_VARIABLES = (
     "AERIS_URL", "KATAPULT_ORGANIZATION_ID", "KATAPULT_DATA_CENTER_ID",
@@ -31,9 +35,11 @@ REQUIRED_VARIABLES = (
     "KATAPULT_UBUNTU_TEMPLATE", "KATAPULT_PACKAGE", "AERIS_PRIVATE_SUBNET",
     "KATAPULT_UBUNTU_VERSION", "KATAPULT_SSH_KEY_ID",
     "AERIS_PRIVATE_GATEWAY", "AERIS_PRIVATE_DNS",
-    "AERIS_MANAGEMENT_CIDR", "AERIS_WORKER_VERSION", "AERIS_RUNTIME_VERSION",
-    "AERIS_RUNTIME_REFERENCE", "AERIS_PROTECTED_SUBNETS",
+    "AERIS_MANAGEMENT_CIDR", "AERIS_PROTECTED_SUBNETS",
     "AERIS_SITE_ID_START", "AERIS_SITE_ID_END",
+)
+FALLBACK_RELEASE_VARIABLES = (
+    "AERIS_WORKER_VERSION", "AERIS_RUNTIME_VERSION", "AERIS_RUNTIME_REFERENCE",
 )
 
 
@@ -48,6 +54,9 @@ def configuration(environment):
     if missing:
         raise ContractError("Missing GitHub Variables: " + ", ".join(missing))
     values = {name: environment[name] for name in REQUIRED_VARIABLES}
+    values.update({name: environment.get(name, "") for name in FALLBACK_RELEASE_VARIABLES})
+    values["AERIS_ALLOW_PROVISIONING"] = environment.get("AERIS_ALLOW_PROVISIONING", "false")
+    values["AERIS_GVISOR_RELEASE"] = environment.get("AERIS_GVISOR_RELEASE", DEFAULT_GVISOR_RELEASE)
     for name, value in values.items():
         if not isinstance(value, str) or value != value.strip() or any(ord(char) < 32 for char in value):
             raise ContractError(f"{name} must be a string without surrounding whitespace/control characters.")
@@ -93,14 +102,18 @@ def configuration(environment):
     if len(set(groups)) != len(groups):
         raise ContractError("Security-group IDs must be distinct.")
     values["security_group_ids"] = groups
+    if values["AERIS_ALLOW_PROVISIONING"] not in ("true", "false"):
+        raise ContractError("AERIS_ALLOW_PROVISIONING must be exactly true or false.")
+    if not re.fullmatch(r"[0-9]{8}\.[0-9]+", values["AERIS_GVISOR_RELEASE"]):
+        raise ContractError("AERIS_GVISOR_RELEASE must be a pinned release such as 20251208.0.")
     return values
 
 
 def request_terms(profile, name, config, request_id, pool_id, address):
-    """Bind operator profile defaults and GitHub releases to a common request."""
-    if not isinstance(profile, dict) or set(profile) != {
-        "schema_version", "pool_mode", "system_disk_gb", "worker"
-    } or type(profile["schema_version"]) is not int or profile["schema_version"] != 1:
+    """Bind portal release snapshots or repository defaults to a common request."""
+    required = {"schema_version", "pool_mode", "system_disk_gb", "worker"}
+    if not isinstance(profile, dict) or set(profile) not in (required, required | {"releases"}) \
+            or type(profile["schema_version"]) is not int or profile["schema_version"] != 1:
         raise ContractError("Unsupported profile schema.")
     if profile["pool_mode"] not in MODES:
         raise ContractError("Unsupported profile pool mode.")
@@ -112,9 +125,21 @@ def request_terms(profile, name, config, request_id, pool_id, address):
         "api_port", "site_cpu_millis", "site_memory_mb", "site_disk_mb"
     }:
         raise ContractError("Unsupported profile worker fields.")
-    worker = dict(worker, version=config["AERIS_WORKER_VERSION"],
-                  runtime_version=config["AERIS_RUNTIME_VERSION"],
-                  runtime_reference=config["AERIS_RUNTIME_REFERENCE"])
+    releases = profile.get("releases")
+    if releases is not None:
+        if not isinstance(releases, dict) or set(releases) != {
+            "worker_version", "runtime_version", "runtime_reference"
+        }:
+            raise ContractError("The portal release snapshot has unsupported fields.")
+        worker = dict(worker, version=releases["worker_version"],
+                      runtime_version=releases["runtime_version"],
+                      runtime_reference=releases["runtime_reference"])
+    else:
+        if any(not config[name] for name in FALLBACK_RELEASE_VARIABLES):
+            raise ContractError("Provide the pinned Aeris releases in the portal profile or configure all three release fallback variables.")
+        worker = dict(worker, version=config["AERIS_WORKER_VERSION"],
+                      runtime_version=config["AERIS_RUNTIME_VERSION"],
+                      runtime_reference=config["AERIS_RUNTIME_REFERENCE"])
     if type(worker["site_disk_mb"]) is not int or worker["site_disk_mb"] >= profile["system_disk_gb"] * 1000:
         raise ContractError("Site disk allowance must leave space on the system disk for the host.")
     host = private_address(address, config["AERIS_PRIVATE_SUBNET"])
@@ -152,6 +177,7 @@ def bootstrap_user_data(config, request, credential):
     protected = ",".join(config["protected_subnets"])
     script = f"""#!/bin/sh
 set -eu
+export HOME=/root
 umask 077
 work=$(mktemp -d /run/aeris-bootstrap.XXXXXX)
 trap 'rm -rf "$work"; rm -f /usr/local/sbin/aeris-bootstrap.sh' EXIT
@@ -212,9 +238,25 @@ size=$(wc -c < "$work/worker.tar.gz")
 [ "$size" -le 25165824 ] || {{ echo "Aeris worker bundle exceeds the supported size." >&2; exit 1; }}
 tar -tzf "$work/worker.tar.gz" >/dev/null 2>&1 || {{ echo "Aeris worker bundle is invalid." >&2; exit 1; }}
 tar -xzf "$work/worker.tar.gz" -C "$work"
+apt-get update
+DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \\
+    ca-certificates curl docker.io docker-compose-v2 nftables python3 tar git golang-go
+systemctl enable --now docker
+case "$(dpkg --print-architecture)" in
+    amd64) gvisor_arch=x86_64 ;;
+    *) echo "The current worker bundle and gVisor release require amd64." >&2; exit 1 ;;
+esac
+gvisor_url=https://storage.googleapis.com/gvisor/releases/release/{shlex.quote(config["AERIS_GVISOR_RELEASE"])}/"$gvisor_arch"/runsc
+curl -fsSL "$gvisor_url" -o "$work/runsc"
+curl -fsSL "$gvisor_url.sha512" -o "$work/runsc.sha512"
+(cd "$work" && sha512sum --check runsc.sha512)
+install -m 0755 "$work/runsc" /usr/local/bin/runsc
+runsc install
+systemctl restart docker
 set -- /sys/class/net/*/device
 [ "$#" -eq 1 ] && [ -e "$1" ] || {{ echo "Expected one hardware network uplink." >&2; exit 1; }}
 uplink=$(basename "$(dirname "$1")")
+cd "$work"
 "$work/install.sh" --unattended \\
     --network-uplinks "$uplink" \\
     --network-protected-subnets {shlex.quote(protected)} \\
@@ -292,7 +334,7 @@ def vm_spec(profile, config, request, bootstrap=None):
 
 
 def deployment_plan(profile, config, request, bootstrap=None):
-    """Render worker-only creation with a visible live-deployment/bootstrap gate."""
+    """Render worker-only creation and expose live readiness only with a bootstrap credential."""
     body = {
         "organization": {"id": config["KATAPULT_ORGANIZATION_ID"]},
         "xml": vm_spec(profile, config, request, bootstrap),
@@ -302,7 +344,7 @@ def deployment_plan(profile, config, request, bootstrap=None):
         ],
     }
     return {
-        "contract_version": 1, "live_deployment_enabled": False,
+        "contract_version": 1, "live_deployment_enabled": bootstrap is not None,
         "contains_bootstrap_credential": bootstrap is not None,
         "request": request, "aeris_url": config["AERIS_URL"],
         "worker_api_url": worker_endpoint(request),
@@ -316,10 +358,10 @@ def deployment_plan(profile, config, request, bootstrap=None):
             "security_group_ids": config["security_group_ids"],
             "management_cidr": config["AERIS_MANAGEMENT_CIDR"],
         },
-        "blocked_until": [
-            "Operator private egress and static guest configuration for a reserved address are verified.",
-            "Confirm cloud-init delivery and static networking on the private-only test VM.",
-            "Aeris implements scoped authorization, worker enrollment and event reconciliation.",
+        "requirements": [
+            "The connector environment allows provisioning and has a Katapult API token with the required read and create scopes.",
+            "Aeris supports run-scoped installation policies, private worker bundles and replay-safe provisioning events.",
+            "The reserved private address, network routing, security groups and outbound package access are operator-verified.",
         ],
         "ownership": "Only the worker VM is created. Network/security-group definitions are never changed.",
     }
@@ -416,6 +458,194 @@ class Preflight:
                 "security_group_ids": self.config["security_group_ids"],
                 "note": "Verify rules, SSH key, guest address, egress and installed OS independently."}
 
+    def find_existing_vm(self, request):
+        """Find a VM tagged with this exact Aeris request for safe rerun reconciliation."""
+        rows = self.pages("/organizations/organization/virtual_machines", "virtual_machines", {
+            "organization[id]": self.config["KATAPULT_ORGANIZATION_ID"],
+            "annotations[][key]": "aeris.request_id",
+            "annotations[][value]": request["request_id"],
+        })
+        if len(rows) > 1:
+            raise ProvisioningError("Multiple Katapult servers carry this Aeris request ID; reconcile them manually.")
+        if not rows:
+            return None
+        vm = rows[0]
+        if vm.get("hostname") != worker_hostname(request["request_id"]):
+            raise ProvisioningError("The Katapult request annotation belongs to an unexpected server hostname.")
+        identifier(vm.get("id"), "VM id")
+        return vm
+
+    def ensure_vm_address_available(self, request):
+        """Reject an already-used private address or deterministic worker hostname."""
+        rows = self.pages("/organizations/organization/virtual_machines", "virtual_machines", {
+            "organization[id]": self.config["KATAPULT_ORGANIZATION_ID"],
+        })
+        reserved = private_address(request["private_address"]).ip
+        hostname = worker_hostname(request["request_id"])
+        for vm in rows:
+            if vm.get("hostname") == hostname:
+                raise ProvisioningError("A Katapult server already uses this worker hostname.")
+            addresses = vm.get("ip_addresses")
+            if not isinstance(addresses, list):
+                raise ProvisioningError("Katapult returned an invalid virtual-machine address list.")
+            for entry in addresses:
+                value = entry.get("address") if isinstance(entry, dict) else None
+                if not isinstance(value, str):
+                    raise ProvisioningError("Katapult returned an invalid virtual-machine address.")
+                try:
+                    actual = ipaddress.ip_interface(value).ip if "/" in value else ipaddress.ip_address(value)
+                except ValueError:
+                    raise ProvisioningError("Katapult returned an invalid virtual-machine address.") from None
+                if actual == reserved:
+                    raise ProvisioningError("The reserved private address is already assigned to a Katapult server.")
+
+
+def report_event(aeris, event):
+    """Confirm a report after an ambiguous acknowledgement without resubmitting mutations."""
+    try:
+        return aeris.report(event)
+    except ProvisioningError:
+        return aeris.inspect(event)
+
+
+def event_for(aeris, request, phase):
+    """Read one replay-stable phase from Aeris, if it has already been recorded."""
+    if phase in ("infrastructure_created", "installation_started", "installation_reported"):
+        candidate = make_event(request, phase, "katapult", "lookup")
+    elif phase in ("failed", "uncertain"):
+        candidate = make_event(request, phase, "katapult", error_code="lookup")
+    else:
+        candidate = make_event(request, phase, "katapult")
+    return aeris.event(candidate["event_id"])
+
+
+def provision_worker(profile, config, request, provider, aeris, *,
+                     timeout=PROVISION_BUILD_TIMEOUT_SECONDS, interval=PROVISION_POLL_INTERVAL_SECONDS,
+                     sleep=time.sleep):
+    """Create one annotated Katapult worker and reconcile every ambiguous boundary without retrying."""
+    if config["AERIS_ALLOW_PROVISIONING"] != "true":
+        raise ContractError("Set the connector environment variable AERIS_ALLOW_PROVISIONING=true to enable server creation.")
+    if type(timeout) is not int or timeout < 1 or type(interval) is not int or interval < 1:
+        raise ContractError("Provisioning poll timeout and interval must be positive integers.")
+
+    created = event_for(aeris, request, "infrastructure_created")
+    if created is not None:
+        return {"request_id": request["request_id"], "provider_server_id": created["provider_server_id"],
+                "provider_build_id": created.get("provider_build_id"), "reconciled": True}
+    failed = event_for(aeris, request, "failed")
+    if failed is not None:
+        raise ProvisioningError("This provisioning request was already marked failed; inspect it before starting another.")
+    uncertain = event_for(aeris, request, "uncertain")
+    if uncertain is not None:
+        raise ProvisioningError("This provisioning request has an uncertain outcome; inspect Katapult before retrying.")
+
+    requested_event = make_event(request, "requested", "katapult")
+    previous_request = aeris.event(requested_event["event_id"])
+    if previous_request is not None:
+        existing = provider.find_existing_vm(request)
+        if existing is not None:
+            event = make_event(request, "infrastructure_created", "katapult", existing["id"])
+            report_event(aeris, event)
+            return {"request_id": request["request_id"], "provider_server_id": existing["id"],
+                    "reconciled": True}
+        event = make_event(request, "uncertain", "katapult", error_code="create_outcome_unknown")
+        report_event(aeris, event)
+        raise ProvisioningError("A previous attempt reached the server-creation boundary; inspect Katapult before retrying.")
+
+    try:
+        provider.verify(profile)
+        aeris.installation_policy(request)
+        existing = provider.find_existing_vm(request)
+        if existing is not None:
+            report_event(aeris, requested_event)
+            event = make_event(request, "infrastructure_created", "katapult", existing["id"])
+            report_event(aeris, event)
+            return {"request_id": request["request_id"], "provider_server_id": existing["id"],
+                    "reconciled": True}
+        provider.ensure_vm_address_available(request)
+    except (ContractError, ProvisioningError):
+        report_event(aeris, make_event(request, "failed", "katapult", error_code="preflight_failed"))
+        raise
+
+    report_event(aeris, requested_event)
+    try:
+        credential = aeris.bootstrap_token(request)
+    except (ContractError, ProvisioningError):
+        report_event(aeris, make_event(request, "failed", "katapult", error_code="bootstrap_unavailable"))
+        raise
+
+    plan = deployment_plan(profile, config, request, credential)
+    try:
+        created_response = provider.transport.request(
+            "POST", plan["create"]["url"], provider.token, plan["create"]["body"],
+        )
+    except (ContractError, ProvisioningError) as error:
+        status_code = getattr(error, "status_code", None)
+        if status_code is not None and 400 <= status_code < 500:
+            report_event(aeris, make_event(request, "failed", "katapult", error_code="create_rejected"))
+        else:
+            report_event(aeris, make_event(request, "uncertain", "katapult", error_code="create_unconfirmed"))
+        raise
+
+    build = created_response.get("virtual_machine_build")
+    task = created_response.get("task")
+    try:
+        if not isinstance(build, dict) or not isinstance(task, dict):
+            raise ContractError("Katapult returned an incomplete VM build acknowledgement.")
+        build_id = identifier(build.get("id"), "build id")
+        task_id = identifier(task.get("id"), "task id")
+        state = build.get("state")
+        if state not in ("pending", "building", "draft", "complete", "failed"):
+            raise ContractError("Katapult returned an unsupported VM build state.")
+    except ContractError:
+        report_event(aeris, make_event(request, "uncertain", "katapult", error_code="create_response_invalid"))
+        raise ProvisioningError("Katapult's server-creation response could not be reconciled.") from None
+
+    if state == "failed":
+        report_event(aeris, make_event(request, "failed", "katapult", build_id=build_id,
+                                       error_code="build_failed"))
+        raise ProvisioningError("Katapult reported that the server build failed; inspect the provider.")
+
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            result = provider.get("/virtual_machines/builds/virtual_machine_build",
+                                  {"virtual_machine_build[id]": build_id})
+            build = result.get("virtual_machine_build")
+            if not isinstance(build, dict) or build.get("id") != build_id:
+                raise ProvisioningError("Katapult returned a missing or mismatched VM build.")
+            state = build.get("state")
+            if state not in ("pending", "building", "draft", "complete", "failed"):
+                raise ProvisioningError("Katapult returned an unsupported VM build state.")
+        except (ContractError, ProvisioningError):
+            report_event(aeris, make_event(request, "uncertain", "katapult", build_id=build_id,
+                                           error_code="build_status_unknown"))
+            raise
+
+        if state == "failed":
+            report_event(aeris, make_event(request, "failed", "katapult", build_id=build_id,
+                                           error_code="build_failed"))
+            raise ProvisioningError("Katapult reported that the server build failed; inspect the provider.")
+        if state == "complete":
+            vm = build.get("virtual_machine")
+            try:
+                if not isinstance(vm, dict) or vm.get("hostname") != worker_hostname(request["request_id"]):
+                    raise ContractError("Completed build has an unexpected server identity.")
+                server_id = identifier(vm.get("id"), "VM id")
+            except ContractError:
+                report_event(aeris, make_event(request, "uncertain", "katapult", build_id=build_id,
+                                               error_code="build_identity_unknown"))
+                raise ProvisioningError("Katapult completed a build without the expected server identity.") from None
+            event = make_event(request, "infrastructure_created", "katapult", server_id, build_id)
+            report_event(aeris, event)
+            return {"request_id": request["request_id"], "task_id": task_id, "provider_build_id": build_id,
+                    "provider_server_id": server_id, "build": state, "reconciled": False}
+        if time.monotonic() >= deadline:
+            report_event(aeris, make_event(request, "uncertain", "katapult", build_id=build_id,
+                                           error_code="build_timeout"))
+            raise ProvisioningError("Katapult build timed out; inspect the provider before retrying.")
+        sleep(min(interval, max(0, deadline - time.monotonic())))
+
 
 def write_outputs(plan, destination, server_id):
     """Write only non-secret contracts and provider request previews."""
@@ -441,9 +671,9 @@ def write_outputs(plan, destination, server_id):
 
 
 def main(argv=None):
-    """Keep billable test creation separate from all workflow operations."""
+    """Keep live workflow provisioning gated and distinct from local billable test commands."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("demo", "render", "preflight", "create-test-vm", "resume"))
+    parser.add_argument("command", choices=("demo", "render", "preflight", "provision", "create-test-vm", "resume"))
     parser.add_argument("--confirm-billable-request")
     parser.add_argument("--pool-mode", choices=MODES)
     parser.add_argument("--profile", default=PROFILES[0])
@@ -464,8 +694,8 @@ def main(argv=None):
         config = configuration(environment)
         identifier(args.profile, "profile")
         if args.profile_json:
-            if args.command not in ("render", "preflight") or not args.pool_mode or len(args.profile_json) > 4096:
-                raise ContractError("A portal profile is allowed only for a pool-bound preview or preflight.")
+            if args.command not in ("render", "preflight", "provision") or not args.pool_mode or len(args.profile_json) > 4096:
+                raise ContractError("A portal profile is allowed only for a pool-bound preview, preflight or provision.")
             profile = json.loads(args.profile_json)
         else:
             if args.profile not in PROFILES:
@@ -474,20 +704,28 @@ def main(argv=None):
         request = request_terms(profile, args.profile, config, args.request_id, args.pool_id, args.private_address)
         if args.pool_mode and request["pool_mode"] != args.pool_mode:
             raise ContractError("Profile does not match the Aeris pool mode.")
-        if args.command in ("preflight", "create-test-vm", "resume"):
+        if args.command in ("preflight", "provision", "create-test-vm", "resume"):
             if any("DEMO_ONLY" in value for value in config.values() if isinstance(value, str)):
                 raise ContractError("Demo resource identifiers cannot be used for provider preflight.")
-            client = Preflight(config, os.environ.get("KATAPULT_API_TOKEN"))
+            provider = Preflight(config, os.environ.get("KATAPULT_API_TOKEN"))
             if args.command == "preflight":
-                result = client.verify(profile)
+                result = provider.verify(profile)
+            elif args.command == "provision":
+                if os.environ.get("GITHUB_ACTIONS") != "true":
+                    raise ContractError("Live provisioning is available only in the reviewed GitHub Actions workflow.")
+                if config["AERIS_ALLOW_PROVISIONING"] != "true":
+                    raise ContractError("Set AERIS_ALLOW_PROVISIONING=true in the connector environment to enable server creation.")
+                identity = github_oidc_token(request["request_id"], os.environ)
+                aeris = AerisClient(config["AERIS_URL"], identity)
+                result = provision_worker(profile, config, request, provider, aeris)
             else:
                 if args.command == "create-test-vm":
                     if os.environ.get("GITHUB_ACTIONS"):
                         raise ContractError("Use a persistent local journal, not a GitHub runner.")
                     if args.confirm_billable_request != args.request_id:
                         raise ContractError("Repeat the request ID with --confirm-billable-request to create a paid VM.")
-                    client.verify(profile)
-                result = provision(client, deployment_plan(profile, config, request),
+                    provider.verify(profile)
+                result = provision(provider, deployment_plan(profile, config, request),
                                    Path.home() / ".aeris-katapult" / "requests.sqlite",
                                    create=args.command == "create-test-vm")
         else:

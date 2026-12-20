@@ -1,4 +1,4 @@
-name: Prepare Katapult worker deployment
+name: Provision Katapult worker
 run-name: Aeris ${{ inputs.request_id }} / pool ${{ inputs.pool_id }}
 'on':
   workflow_dispatch:
@@ -35,12 +35,15 @@ run-name: Aeris ${{ inputs.request_id }} / pool ${{ inputs.pool_id }}
         description: Reserved private IPv4 address including prefix
         type: string
         required: true
-      preflight:
-        description: Also check existing cloud resources (read-only)
-        type: boolean
-        default: false
+      operation:
+        description: Preview, verify provider resources, or create a billable server and install a worker
+        type: choice
+        options: [preview, preflight, provision]
+        default: preview
+        required: true
 permissions:
   contents: read
+  id-token: write
 concurrency:
   group: katapult-${{ inputs.environment }}-${{ inputs.request_id }}
   cancel-in-progress: false
@@ -48,7 +51,7 @@ jobs:
   prepare:
     runs-on: ubuntu-24.04
     environment: ${{ inputs.environment }}
-    timeout-minutes: 10
+    timeout-minutes: 45
     env:
       PYTHONPATH: ${{ github.workspace }}/.helper/src
       AERIS_URL: ${{ vars.AERIS_URL }}
@@ -68,6 +71,8 @@ jobs:
       AERIS_PROTECTED_SUBNETS: ${{ vars.AERIS_PROTECTED_SUBNETS }}
       AERIS_SITE_ID_START: ${{ vars.AERIS_SITE_ID_START }}
       AERIS_SITE_ID_END: ${{ vars.AERIS_SITE_ID_END }}
+      AERIS_ALLOW_PROVISIONING: ${{ vars.AERIS_ALLOW_PROVISIONING || 'false' }}
+      AERIS_GVISOR_RELEASE: ${{ vars.AERIS_GVISOR_RELEASE || '20251208.0' }}
       AERIS_WORKER_VERSION: ${{ vars.AERIS_WORKER_VERSION }}
       AERIS_RUNTIME_VERSION: ${{ vars.AERIS_RUNTIME_VERSION }}
       AERIS_RUNTIME_REFERENCE: ${{ vars.AERIS_RUNTIME_REFERENCE }}
@@ -116,13 +121,21 @@ jobs:
           command: validate
           request: out/request.json
       - name: Verify existing infrastructure (read-only)
-        if: ${{ inputs.preflight }}
+        if: ${{ inputs.operation == 'preflight' }}
         env:
           KATAPULT_API_TOKEN: ${{ secrets.KATAPULT_API_TOKEN }}
         run: |
           python3 scripts/connector.py preflight --profile="$PROFILE" --profile-json="$PROFILE_JSON" --pool-mode="$POOL_MODE" \
             --request-id="$REQUEST_ID" --pool-id="$POOL_ID" --private-address="$PRIVATE_ADDRESS"
+      - name: Create Katapult server and install Aeris worker
+        if: ${{ inputs.operation == 'provision' }}
+        env:
+          KATAPULT_API_TOKEN: ${{ secrets.KATAPULT_API_TOKEN }}
+        run: |
+          python3 scripts/connector.py provision --profile="$PROFILE" --profile-json="$PROFILE_JSON" --pool-mode="$POOL_MODE" \
+            --request-id="$REQUEST_ID" --pool-id="$POOL_ID" --private-address="$PRIVATE_ADDRESS"
       - name: Save non-secret deployment preview
+        if: ${{ inputs.operation != 'provision' }}
         uses: actions/upload-artifact@v4
         with:
           name: worker-preview-${{ inputs.request_id }}

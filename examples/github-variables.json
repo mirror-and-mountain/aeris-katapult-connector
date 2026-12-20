@@ -15,6 +15,8 @@
   "AERIS_PROTECTED_SUBNETS": "[\"10.42.0.0/24\"]",
   "AERIS_SITE_ID_START": "1000000",
   "AERIS_SITE_ID_END": "1065535",
+  "AERIS_ALLOW_PROVISIONING": "false",
+  "AERIS_GVISOR_RELEASE": "20251208.0",
   "AERIS_WORKER_VERSION": "v1.0.0",
   "AERIS_RUNTIME_VERSION": "v1.0.0",
   "AERIS_RUNTIME_REFERENCE": "ghcr.io/mirror-and-mountain/aeris-worker-release@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"

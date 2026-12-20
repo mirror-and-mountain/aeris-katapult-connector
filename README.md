@@ -5,13 +5,14 @@ Cloud. Paired with the separate [Aeris Provisioning Helper](../aeris-provisionin
 Both projects are local development scaffolds, not published template repositories
 or production releases.
 
-**Implemented:** offline deployment rendering, strict required configuration,
-shared provisioning contracts, a GitHub preparation workflow and authenticated,
-read-only checks of existing networks/security groups.
+**Implemented:** offline deployment rendering, authenticated read-only checks,
+and an explicitly gated GitHub workflow that can create a Katapult VM, install
+the worker on first boot, and report provider events to Aeris. The independent
+local billable test command remains available for provider API diagnostics.
 
-**Experimental:** a separate local command can create a **billable** test VM with
-static guest networking. Neither the workflow nor Aeris invokes it. No automatic
-worker installation, enrollment, readiness or destruction.
+**Not yet live-verified:** the full workflow requires a real Katapult
+environment, an Aeris host reachable by both the runner and worker, and an
+operator-approved first server. It never destroys servers automatically.
 
 ## Recommended topology
 
@@ -26,7 +27,7 @@ Operators set up the environment **before** using the connector:
 - Reserve a unique private IP in your own inventory first, excluding gateways,
   DNS and other infrastructure. No DHCP server is assumed.
 
-The planned creation request attaches the supplied private network and security
+The creation request attaches the supplied private network and security
 groups **at VM creation**, using Katapult's documented advanced XML specification.
 It has no public-network interface or IP allocation. It never creates/deletes
 networks/security groups, changes their rules or replaces shared associations.
@@ -79,6 +80,13 @@ python3 -m aeris_provisioning_helper report --event out/infrastructure-event.jso
 The final command is a **preview**, printing `"sent": false` without contacting
 Aeris. Do not send fabricated demo events to a real portal.
 
+Live VM creation is accepted only by the GitHub Actions workflow, with
+`operation: provision` and the environment's `AERIS_ALLOW_PROVISIONING` set to
+exactly `true`. Local runs and previews cannot create a server. A create timeout
+or other ambiguous response is reported as uncertain and is never retried
+automatically; inspect the request annotation in Katapult before any manual
+retry.
+
 ## Versions
 
 Each major version has a long-lived branch, such as `1.x`. Fixes and compatible
@@ -111,9 +119,11 @@ connector template and create a GitHub Environment containing these **Variables*
 | `AERIS_MANAGEMENT_CIDR` | Private source CIDR permitted to manage worker APIs |
 | `AERIS_PROTECTED_SUBNETS` | JSON array of every non-public routed IPv4 subnet, including the worker and management networks |
 | `AERIS_SITE_ID_START` / `AERIS_SITE_ID_END` | Dedicated inclusive host UID/GID range for worker environments; 100000 or higher, at most 65536 IDs. Use `1000000`/`1065535`: it avoids Ubuntu's default `/etc/subuid` ranges, which start at 100000 |
-| `AERIS_WORKER_VERSION` | Approved explicit worker release tag |
-| `AERIS_RUNTIME_VERSION` | Approved explicit runtime release tag |
-| `AERIS_RUNTIME_REFERENCE` | Approved immutable Aeris runtime reference with SHA256 digest |
+| `AERIS_ALLOW_PROVISIONING` | Exact string `true` only after review; otherwise leave unset or set to `false` |
+| `AERIS_GVISOR_RELEASE` | Pinned gVisor release, for example `20251208.0`; defaults to that release |
+| `AERIS_WORKER_VERSION` | Optional fallback worker release tag for repository profiles without an Aeris release snapshot |
+| `AERIS_RUNTIME_VERSION` | Optional fallback runtime release tag for repository profiles without an Aeris release snapshot |
+| `AERIS_RUNTIME_REFERENCE` | Optional fallback immutable Aeris runtime reference with SHA256 digest |
 | `AERIS_HELPER_REPOSITORY` | Published shared helper `owner/repository` |
 | `AERIS_HELPER_REF` | Helper version branch (e.g. `1.x`), release tag (e.g. `v1.0.0`) or full commit SHA |
 
@@ -122,6 +132,13 @@ repository (Actions: read and write), then add it under **Settings > Integration
 > GitHub > Provisioning connectors** in Aeris and choose **Check access**. The
 repository can stay private: Aeris requests a token scoped to that one repository
 on each dispatch.
+
+Use multiple GitHub Environments in the same connector repository when you need
+different deployment targets. For example, `katapult-network-a` and
+`katapult-network-b` can each have their own VNet, security groups, subnet,
+gateway, DNS, management CIDR, and API token. Add the matching named environment
+to each Aeris connector. Forks are only needed when the connector code or
+workflow itself must be maintained independently.
 
 The workflow requires the helper repository/ref explicitly: it does not assume
 the currently local helper has already been published. The recommended helper
@@ -135,31 +152,41 @@ helper commit it used in the job summary.
 [Tests](.github/workflows/tests.yml) run on every push and pull request against the
 same helper Variables, falling back to the public helper's `1.x` branch when unset.
 
-For the optional provider preflight, configure the **Secret**
-`KATAPULT_API_TOKEN`. Use an organization-scoped token with
-`virtual_networks:read`, `security_groups:read`, `virtual_machine_packages:read`
-and `disk_templates:read`. A source-restricted token needs
-a runner whose egress addresses satisfy that restriction.
+Configure the **Secret** `KATAPULT_API_TOKEN` in each connector Environment.
+Use an organization-scoped token with `virtual_machines` and
+`virtual_machines:read`, plus `virtual_networks:read`, `security_groups:read`,
+`virtual_machine_packages:read` and `disk_templates:read` for provider
+preflight and address/hostname collision checks. A source-restricted token
+needs a runner whose egress addresses satisfy that restriction.
 
 GitHub templates cannot create empty Secrets or copy values. These names are
 documented requirements; operators add values themselves. Never put long-lived
-credentials in profiles, workflow inputs, generated files, user-data or logs. A
-future live first boot may contain only the short-lived, single-use Aeris bundle
-credential in private cloud-init user-data; it is not included in preview files.
+credentials in profiles, workflow inputs, generated files, user-data or logs.
+First boot receives only the short-lived, single-use Aeris bundle credential in
+private cloud-init user-data; it is not included in preview files.
 
 [The workflow](.github/workflows/provision-worker.yml) tests both projects,
-renders a selected profile, validates its request through the helper action,
-optionally performs **GET-only** provider checks, and saves only a short-lived
-allowlist of non-secret preview files. It never sends a VM creation request.
-Protect the chosen GitHub Environment and review connector/helper updates before
-making provider credentials available to them.
+renders a selected profile and validates its request. `preview` makes no
+provider calls; `preflight` performs read-only provider checks; `provision`
+requires the explicit safety variable, obtains request-scoped GitHub OIDC
+identity, gets Aeris's immutable installation policy and single-use bundle
+credential, creates the VM and polls its build. A first-boot script installs
+Docker, Go, nftables and the pinned gVisor binary after checking its SHA-512,
+then runs the bundle installer from its extracted directory. The worker bundle
+registers the new connection in its target pool.
 
-For future live reporting, the helper can obtain a request-scoped GitHub OIDC
-identity; the portal currently authenticates that identity but does not support
-the helper's alternative scoped token. Enrollment is not implemented and live
-reporting remains gated. A GitHub runner must be able to reach the Aeris origin
-if reporting is enabled. Do not expose worker management publicly to make a
-hosted runner work.
+The workflow has permission to request an ID token, a 45-minute timeout, and a
+per-request concurrency group. It saves preview artifacts only for
+non-provisioning runs. Protect each GitHub Environment and review
+connector/helper updates before granting them provider credentials. The runner
+and worker must both reach the configured Aeris origin. Do not expose worker
+management publicly to make a hosted runner work.
+
+Aeris sends the selected worker and runtime releases in its immutable run
+profile. Those values take precedence over the optional release fallback
+variables above, so a change to an Environment's defaults cannot alter an
+already-dispatched run. Repository-owned profiles without a release snapshot
+must use all three fallback variables.
 
 ## Profiles and placement
 
@@ -171,16 +198,15 @@ selected profile against the pool mode supplied by Aeris.
 
 Infrastructure IDs and release identities for preview and preflight belong in
 Variables rather than placeholder fields in connector profiles. Aeris provisioning
-profiles can separately record release selections for future live runs; this
-connector does not yet install from those selections. Verify CPU/RAM, disk
-headroom, template OS and release compatibility yourself; rendering does not prove their availability or
-create isolation. Aeris pool policies determine actual placement.
+profiles record release selections used by live runs. The connector checks
+CPU/RAM, disk headroom, template OS and release compatibility before creation;
+rendering alone does not prove their availability or create isolation. Aeris
+pool policies determine actual placement.
 
-An updated Aeris portal can also dispatch a non-secret profile snapshot and its
-provider package permalink. The workflow accepts that snapshot only for preview
-and read-only preflight and checks its pool mode and contract. Publish and pin
-the updated connector before dispatching portal profiles. It does not create,
-install or enroll a worker; never put credentials in the snapshot.
+An updated Aeris portal dispatches a non-secret profile snapshot and its
+provider package permalink. The workflow accepts that snapshot only with the
+matching pool mode and contract. Publish and pin the updated connector before
+dispatching portal profiles; never put credentials in the snapshot.
 
 ## Read-only provider preflight
 
@@ -205,8 +231,8 @@ firewall rules, IP availability, connectivity or egress.
 ## Local billable test only
 
 After successful preflight, check console access and pricing. Use a separate
-local token with the read scopes above plus `virtual_machines`. Never put a
-write-capable token in the preparation workflow. Use one persistent workstation,
+local token with the read scopes above plus `virtual_machines`. Do not reuse the
+connector Environment secret for local tests. Use one persistent workstation,
 one operator-managed reservation and a fresh unique ID. Inspect `render` first.
 
 ```sh
@@ -233,17 +259,12 @@ confirm the private NIC, no public IP and expected groups. Confirm approved SSH
 access from the management network. If delivery fails, retain console diagnostics;
 do not add a public NIC. Manually remove the test VM when finished to stop charges.
 
-The helper has a request-scoped bootstrap client and the connector can render
-private cloud-init that polls Aeris and invokes the bundled `install.sh
---unattended` with explicit Linux isolation settings. The current workflow does
-not request a bootstrap credential, create a VM, or put a credential in an
-artifact; live dispatch remains disabled. Do not turn it on until the full
-create/install/enrollment/readiness path has been tested. Enrollment and
-independent Aeris readiness still require portal work.
-
-Persist and reconcile uncertain outcomes before retrying creation. Annotation
-values are correlation metadata, not provider idempotency guarantees. Never
-automatically destroy a worker that might contain customer data.
+Persist and reconcile uncertain outcomes before retrying creation. Katapult
+request annotations are correlation metadata, not provider idempotency
+guarantees. Never automatically destroy a worker that might contain customer
+data. The first live test should use a fresh server and reserved address, and
+verify the provider VM, cloud-init result, worker API connection, bundle state,
+pool membership and runtime pin in Aeris.
 
 ## Official references
 
