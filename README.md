@@ -156,8 +156,10 @@ Configure the **Secret** `KATAPULT_API_TOKEN` in each connector Environment.
 Use an organization-scoped token with `virtual_machines` and
 `virtual_machines:read`, plus `virtual_networks:read`, `security_groups:read`,
 `virtual_machine_packages:read` and `disk_templates:read` for provider
-preflight and address/hostname collision checks. A source-restricted token
-needs a runner whose egress addresses satisfy that restriction.
+preflight and address/hostname collision checks. An empty first page with zero
+total pages is a valid discovery result; inconsistent page counts stop
+provisioning. A source-restricted token needs a runner whose egress addresses
+satisfy that restriction.
 
 GitHub templates cannot create empty Secrets or copy values. These names are
 documented requirements; operators add values themselves. Never put long-lived

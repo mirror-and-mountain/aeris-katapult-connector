@@ -400,9 +400,10 @@ class Preflight:
             records.extend(rows)
             total = pagination.get("total_pages")
             if total is not None:
-                if type(total) is not int or total < page:
-                    raise ProvisioningError("Provider returned invalid page counts.")
-                if page == total:
+                empty_collection = page == 1 and not rows and total == 0
+                if type(total) is not int or (total < page and not empty_collection):
+                    raise ProvisioningError(f"Provider returned invalid page counts for {resource} (page {page}).")
+                if page == total or empty_collection:
                     return records
             elif len(rows) < per_page:
                 return records

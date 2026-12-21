@@ -466,6 +466,16 @@ class ConnectorTest(unittest.TestCase):
         with self.assertRaisesRegex(ProvisioningError, "worker hostname"):
             provider.ensure_vm_address_available(request)
 
+    def test_vm_discovery_accepts_an_empty_first_page_with_zero_total_pages(self):
+        response = listing("virtual_machines", [], total_pages=0)
+        transport = FakeTransport([response, response])
+        provider = connector.Preflight(self.config, "test", transport)
+        request = self.request()
+
+        self.assertIsNone(provider.find_existing_vm(request))
+        provider.ensure_vm_address_available(request)
+        self.assertEqual(len(transport.calls), 2)
+
     def test_preflight_fails_closed_for_wrong_location_missing_membership_or_open_group(self):
         responses = self.preflight_responses()
         responses[0]["virtual_networks"][0]["data_center"]["id"] = "other_dc"
@@ -490,10 +500,18 @@ class ConnectorTest(unittest.TestCase):
             {"virtual_networks": []},
             listing("virtual_networks", [], page=2),
             listing("virtual_networks", [], total_pages=False),
+            listing("virtual_networks", [], total_pages=-1),
+            listing("virtual_networks", [{"id": "network"}], total_pages=0),
             listing("virtual_networks", ["not-a-resource"]),
         ):
             with self.subTest(response=response), self.assertRaises(ProvisioningError):
                 connector.Preflight(self.config, "test", FakeTransport([response])).organization_resources("virtual_networks")
+        responses = [
+            listing("virtual_networks", [{"id": "network"}], total_pages=2),
+            listing("virtual_networks", [], page=2, total_pages=0),
+        ]
+        with self.assertRaisesRegex(ProvisioningError, "invalid page counts"):
+            connector.Preflight(self.config, "test", FakeTransport(responses)).organization_resources("virtual_networks")
         responses = [listing("virtual_networks", [], page=page, total_pages=101) for page in range(1, 101)]
         transport = FakeTransport(responses)
         with self.assertRaises(ProvisioningError):
