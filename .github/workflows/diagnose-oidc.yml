@@ -18,3 +18,11 @@ jobs:
           url = urlsplit(os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"])
           print(f"{url.scheme}://{url.netloc}")
           PY
+
+      - name: Check Aeris API reachability
+        run: |
+          curl -4 -sS --connect-timeout 5 --max-time 15 \
+            -A 'Python-urllib/3.12' \
+            -H 'Accept: application/json' \
+            -w '\nHTTP %{http_code}\n' \
+            https://aeris.mmtn.cloud/api/v1/infrastructure/provisioning/capabilities
