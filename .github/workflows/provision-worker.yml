@@ -11,7 +11,7 @@ run-name: Aeris ${{ inputs.request_id }} / pool ${{ inputs.pool_id }}
         type: string
         default: krystal-ubuntu-shared
       profile_json:
-        description: Non-secret profile snapshot from Aeris, for preview and preflight only
+        description: Non-secret profile snapshot from Aeris
         type: string
         required: false
       package_id:
@@ -41,6 +41,10 @@ run-name: Aeris ${{ inputs.request_id }} / pool ${{ inputs.pool_id }}
         options: [preview, preflight, provision]
         default: preview
         required: true
+      preflight:
+        description: Legacy Aeris flag that upgrades a preview to read-only preflight
+        type: string
+        required: false
 permissions:
   contents: read
   id-token: write
@@ -121,7 +125,7 @@ jobs:
           command: validate
           request: out/request.json
       - name: Verify existing infrastructure (read-only)
-        if: ${{ inputs.operation == 'preflight' }}
+        if: ${{ inputs.operation == 'preflight' || (inputs.operation == 'preview' && inputs.preflight == 'true') }}
         env:
           KATAPULT_API_TOKEN: ${{ secrets.KATAPULT_API_TOKEN }}
         run: |
