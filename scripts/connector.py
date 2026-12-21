@@ -179,7 +179,8 @@ def bootstrap_user_data(config, request, credential):
 set -eu
 export HOME=/root
 umask 077
-work=$(mktemp -d /run/aeris-bootstrap.XXXXXX)
+# Ubuntu mounts /run noexec; the bundle installer must run from this directory.
+work=$(mktemp -d /var/lib/aeris-bootstrap.XXXXXX)
 trap 'rm -rf "$work"; rm -f /usr/local/sbin/aeris-bootstrap.sh' EXIT
 token={shlex.quote(credential["bootstrap_token"])}
 bundle_url={shlex.quote(bundle_url)}

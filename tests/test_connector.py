@@ -220,6 +220,8 @@ class ConnectorTest(unittest.TestCase):
         self.assertIn("20251208.0", bootstrap)
         self.assertIn("sha512sum --check runsc.sha512", bootstrap)
         self.assertIn('cd "$work"\n"$work/install.sh"', bootstrap)
+        self.assertIn("work=$(mktemp -d /var/lib/aeris-bootstrap.XXXXXX)", bootstrap)
+        self.assertNotIn("/run/aeris-bootstrap", bootstrap)
         with tempfile.TemporaryDirectory() as directory:
             with self.assertRaisesRegex(ContractError, "cannot be written"):
                 connector.write_outputs(plan, Path(directory) / "preview", None)
