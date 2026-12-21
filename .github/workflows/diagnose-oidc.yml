@@ -1,0 +1,20 @@
+name: Diagnose OIDC origin
+
+on:
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+
+jobs:
+  diagnose:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Show OIDC origin only
+        run: |
+          python3 - <<'PY'
+          import os
+          from urllib.parse import urlsplit
+          url = urlsplit(os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"])
+          print(f"{url.scheme}://{url.netloc}")
+          PY
