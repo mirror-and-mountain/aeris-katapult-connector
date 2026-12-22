@@ -112,6 +112,10 @@ connector template and create a GitHub Environment containing these **Variables*
 | `KATAPULT_UBUNTU_TEMPLATE` | Operator-approved Ubuntu 24.04 template permalink |
 | `KATAPULT_UBUNTU_VERSION` | Stable version number from the template's versions list, not its ID |
 | `KATAPULT_SSH_KEY_ID` | Existing organization SSH key ID for test access, not key material |
+| `SUDO_USER` | Optional non-root admin username; defaults to `kc-user` |
+| `ALLOW_ROOT_SSH_LOGIN` | Optional exact `true` or `false`; defaults to `false` |
+| `ALLOW_PASSWORD_AUTH` | Optional exact `true` or `false`; defaults to `false` |
+| `SSH_PORT` | Optional host SSH port from 1–65535; defaults to `22`, must differ from the worker API port |
 | `AERIS_PRIVATE_GATEWAY` | Usable router IP on the worker subnet |
 | `AERIS_PRIVATE_DNS` | Reachable private IPv4 resolver |
 | `KATAPULT_PACKAGE` | VM package permalink, sized for the worker and host overhead |
@@ -139,6 +143,24 @@ different deployment targets. For example, `katapult-network-a` and
 gateway, DNS, management CIDR, and API token. Add the matching named environment
 to each Aeris connector. Forks are only needed when the connector code or
 workflow itself must be maintained independently.
+
+### Host administrator SSH access
+
+These settings are applied through cloud-init, including on legacy Ubuntu templates
+that expose no SSH options. The admin has its own `/home/<SUDO_USER>` directory and
+passwordless sudo. At first boot, the selected organization's SSH key installed by
+Katapult in root's `authorized_keys` is copied to the admin, with private directory
+and file permissions. This is a one-time copy, not ongoing key synchronisation.
+Root SSH login and SSH password authentication are disabled by default; the admin
+account has no usable password. Enabling password authentication does not create
+or distribute passwords. Keyboard-interactive authentication stays disabled.
+
+The connector checks the effective SSH configuration before installing the worker
+and stops installation if the selected key is missing or settings are overridden.
+It handles Ubuntu's socket-activated SSH listener when changing ports. Permit
+the chosen `SSH_PORT` in the Katapult security groups from approved VPN/bastion
+sources **before** provisioning; the connector does not modify security-group
+rules. These host settings do not change site-environment SSH ports.
 
 The workflow requires the helper repository/ref explicitly: it does not assume
 the currently local helper has already been published. The recommended helper

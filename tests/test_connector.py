@@ -130,9 +130,48 @@ class ConnectorTest(unittest.TestCase):
             ("AERIS_ALLOW_PROVISIONING", "yes"),
             ("AERIS_GVISOR_RELEASE", "latest"),
             ("AERIS_URL", "https://user:secret@aeris.example.test"),
+            ("SUDO_USER", "root"),
+            ("SUDO_USER", "Bad User"),
+            ("SUDO_USER", "$(id)"),
+            ("ALLOW_ROOT_SSH_LOGIN", "yes"),
+            ("ALLOW_PASSWORD_AUTH", "FALSE"),
+            ("SSH_PORT", "0"),
+            ("SSH_PORT", "65536"),
+            ("SSH_PORT", "22\n"),
         ]:
             with self.subTest(name=name), self.assertRaises(ContractError):
                 connector.configuration(dict(self.environment, **{name: value}))
+
+    def test_guest_ssh_defaults_and_overrides_are_rendered_for_legacy_templates(self):
+        for overrides, user, port, root, password in [
+            ({name: "" for name in connector.SSH_DEFAULTS}, "kc-user", "22", "no", "no"),
+            ({"SUDO_USER": "ops-admin", "SSH_PORT": "2222", "ALLOW_ROOT_SSH_LOGIN": "true",
+              "ALLOW_PASSWORD_AUTH": "true"}, "ops-admin", "2222", "yes", "yes"),
+        ]:
+            with self.subTest(user=user):
+                config = connector.configuration(dict(self.environment, **overrides))
+                cloud = json.loads(connector.cloud_config(config, self.request()).split("\n", 1)[1])
+                account = cloud["users"][0]
+                self.assertEqual(account["name"], user)
+                self.assertEqual(account["homedir"], "/home/" + user)
+                self.assertEqual(account["sudo"], ["ALL=(ALL) NOPASSWD:ALL"])
+                self.assertTrue(account["lock_passwd"])
+                self.assertFalse(cloud["disable_root"])
+                self.assertEqual(cloud["ssh_pwauth"], password == "yes")
+                files = {entry["path"]: entry for entry in cloud["write_files"]}
+                self.assertEqual(files["/etc/ssh/sshd_config.d/00-aeris-access.conf"]["content"],
+                                 f"Port {port}\nPermitRootLogin {root}\n"
+                                 f"PasswordAuthentication {password}\nKbdInteractiveAuthentication no\n")
+                script = files["/usr/local/sbin/aeris-ssh-access.sh"]["content"]
+                subprocess.run(["sh", "-n"], input=script, text=True, check=True)
+                self.assertIn('/root/.ssh/authorized_keys "$home/.ssh/authorized_keys"', script)
+                self.assertIn("/usr/sbin/sshd -t", script)
+                self.assertIn("/usr/sbin/sshd -T", script)
+                self.assertIn("systemctl restart ssh.socket ssh.service", script)
+                self.assertEqual(cloud["runcmd"], [["/usr/local/sbin/aeris-ssh-access.sh"]])
+        config = connector.configuration(dict(self.environment, SSH_PORT=str(self.profile["worker"]["api_port"])))
+        with self.assertRaisesRegex(ContractError, "worker API port"):
+            connector.request_terms(self.profile, connector.PROFILES[0], config, "request-001", 7, "10.42.0.20/24")
 
     def test_profile_and_address_validation_precede_provider_calls(self):
         for key, value in [
@@ -203,9 +242,11 @@ class ConnectorTest(unittest.TestCase):
         self.assertIs(plan["live_deployment_enabled"], True)
         xml = ET.fromstring(plan["create"]["body"]["xml"])
         cloud = json.loads(xml.findtext("CloudInit/UserData").split("\n", 1)[1])
-        self.assertEqual(cloud["runcmd"], [["/usr/local/sbin/aeris-bootstrap.sh"]])
-        self.assertEqual(cloud["write_files"][0]["permissions"], "0700")
-        bootstrap = cloud["write_files"][0]["content"]
+        self.assertEqual(cloud["runcmd"], [["sh", "-c",
+                                         "/usr/local/sbin/aeris-ssh-access.sh && /usr/local/sbin/aeris-bootstrap.sh"]])
+        files = {entry["path"]: entry for entry in cloud["write_files"]}
+        self.assertEqual(files["/usr/local/sbin/aeris-bootstrap.sh"]["permissions"], "0700")
+        bootstrap = files["/usr/local/sbin/aeris-bootstrap.sh"]["content"]
         self.assertIn('token=' + credential["bootstrap_token"], bootstrap)
         subprocess.run(["sh", "-n"], input=bootstrap, text=True, check=True)
         downloader = bootstrap.split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]

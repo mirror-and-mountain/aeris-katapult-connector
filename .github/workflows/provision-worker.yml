@@ -66,6 +66,10 @@ jobs:
       KATAPULT_UBUNTU_TEMPLATE: ${{ vars.KATAPULT_UBUNTU_TEMPLATE }}
       KATAPULT_UBUNTU_VERSION: ${{ vars.KATAPULT_UBUNTU_VERSION }}
       KATAPULT_SSH_KEY_ID: ${{ vars.KATAPULT_SSH_KEY_ID }}
+      SUDO_USER: ${{ vars.SUDO_USER || 'kc-user' }}
+      ALLOW_ROOT_SSH_LOGIN: ${{ vars.ALLOW_ROOT_SSH_LOGIN || 'false' }}
+      ALLOW_PASSWORD_AUTH: ${{ vars.ALLOW_PASSWORD_AUTH || 'false' }}
+      SSH_PORT: ${{ vars.SSH_PORT || '22' }}
       POOL_MODE: ${{ inputs.pool_mode }}
       KATAPULT_PACKAGE: ${{ inputs.package_id || vars.KATAPULT_PACKAGE }}
       AERIS_PRIVATE_SUBNET: ${{ vars.AERIS_PRIVATE_SUBNET }}

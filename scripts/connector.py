@@ -41,6 +41,10 @@ REQUIRED_VARIABLES = (
 FALLBACK_RELEASE_VARIABLES = (
     "AERIS_WORKER_VERSION", "AERIS_RUNTIME_VERSION", "AERIS_RUNTIME_REFERENCE",
 )
+SSH_DEFAULTS = {
+    "SUDO_USER": "kc-user", "ALLOW_ROOT_SSH_LOGIN": "false",
+    "ALLOW_PASSWORD_AUTH": "false", "SSH_PORT": "22",
+}
 
 
 def read_json(path):
@@ -57,10 +61,19 @@ def configuration(environment):
     values.update({name: environment.get(name, "") for name in FALLBACK_RELEASE_VARIABLES})
     values["AERIS_ALLOW_PROVISIONING"] = environment.get("AERIS_ALLOW_PROVISIONING", "false")
     values["AERIS_GVISOR_RELEASE"] = environment.get("AERIS_GVISOR_RELEASE", DEFAULT_GVISOR_RELEASE)
+    values.update({name: default if environment.get(name, "") == "" else environment[name]
+                   for name, default in SSH_DEFAULTS.items()})
     for name, value in values.items():
         if not isinstance(value, str) or value != value.strip() or any(ord(char) < 32 for char in value):
             raise ContractError(f"{name} must be a string without surrounding whitespace/control characters.")
     https_url(values["AERIS_URL"], base=True)
+    if not re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", values["SUDO_USER"]) or values["SUDO_USER"] == "root":
+        raise ContractError("SUDO_USER must be a non-root Linux username of at most 32 lowercase letters, digits, hyphens or underscores.")
+    for name in ("ALLOW_ROOT_SSH_LOGIN", "ALLOW_PASSWORD_AUTH"):
+        if values[name] not in ("true", "false"):
+            raise ContractError(f"{name} must be exactly true or false.")
+    if not re.fullmatch(r"[1-9][0-9]{0,4}", values["SSH_PORT"]) or int(values["SSH_PORT"]) > 65535:
+        raise ContractError("SSH_PORT must be an integer between 1 and 65535.")
     identifier(values["KATAPULT_SSH_KEY_ID"], "KATAPULT_SSH_KEY_ID")
     if not re.fullmatch(r"[1-9][0-9]{0,8}", values["KATAPULT_UBUNTU_VERSION"]):
         raise ContractError("KATAPULT_UBUNTU_VERSION must be a stable template version number.")
@@ -142,6 +155,8 @@ def request_terms(profile, name, config, request_id, pool_id, address):
                       runtime_reference=config["AERIS_RUNTIME_REFERENCE"])
     if type(worker["site_disk_mb"]) is not int or worker["site_disk_mb"] >= profile["system_disk_gb"] * 1000:
         raise ContractError("Site disk allowance must leave space on the system disk for the host.")
+    if worker["api_port"] == int(config["SSH_PORT"]):
+        raise ContractError("SSH_PORT must differ from the worker API port.")
     host = private_address(address, config["AERIS_PRIVATE_SUBNET"])
     if str(host.ip) in (config["AERIS_PRIVATE_GATEWAY"], config["AERIS_PRIVATE_DNS"]):
         raise ContractError("The reserved worker address conflicts with the gateway or DNS.")
@@ -275,6 +290,48 @@ def obtain_bootstrap_credential(config, request, environment=None, transport=Non
     return AerisClient(config["AERIS_URL"], identity, transport).bootstrap_token(request)
 
 
+def ssh_access_script(config):
+    """Copy the provider-installed key once, then validate and activate the requested SSH policy."""
+    user = config["SUDO_USER"]
+    root_login = "yes" if config["ALLOW_ROOT_SSH_LOGIN"] == "true" else "no"
+    password_auth = "yes" if config["ALLOW_PASSWORD_AUTH"] == "true" else "no"
+    port = config["SSH_PORT"]
+    return f"""#!/bin/sh
+set -eu
+user={shlex.quote(user)}
+home={shlex.quote('/home/' + user)}
+[ "$(id -u "$user")" -ge 1000 ] && [ "$(getent passwd "$user" | cut -d: -f6)" = "$home" ] || {{
+    echo "Expected a non-system sudo user with its own home directory." >&2; exit 1;
+}}
+[ -s /root/.ssh/authorized_keys ] && [ ! -L /root/.ssh/authorized_keys ] || {{
+    echo "Katapult did not install the selected SSH key; refusing worker installation." >&2; exit 1;
+}}
+[ ! -L "$home" ] && [ ! -L "$home/.ssh" ] && [ ! -L "$home/.ssh/authorized_keys" ] || {{
+    echo "Refusing symlinked admin SSH paths." >&2; exit 1;
+}}
+install -d -m 0700 -o "$user" -g "$(id -gn "$user")" "$home/.ssh"
+install -m 0600 -o "$user" -g "$(id -gn "$user")" /root/.ssh/authorized_keys "$home/.ssh/authorized_keys"
+visudo -c
+install -d -m 0755 /run/sshd
+/usr/sbin/sshd -t
+effective=$(/usr/sbin/sshd -T)
+for expected in 'port {port}' 'permitrootlogin {root_login}' 'passwordauthentication {password_auth}' 'kbdinteractiveauthentication no'; do
+    printf '%s\\n' "$effective" | grep -Fx "$expected" >/dev/null || {{
+        echo "Effective SSH policy does not match the requested settings." >&2; exit 1;
+    }}
+done
+[ "$(printf '%s\\n' "$effective" | grep -c '^port ')" -eq 1 ] || {{
+    echo "Unexpected additional SSH listening ports." >&2; exit 1;
+}}
+systemctl daemon-reload
+if systemctl is-active --quiet ssh.socket; then
+    systemctl restart ssh.socket ssh.service
+else
+    systemctl restart ssh.service
+fi
+"""
+
+
 def cloud_config(config, request, bootstrap=None):
     """Configure the sole hardware NIC by MAC and optionally install the private bundle."""
     settings = {
@@ -293,15 +350,40 @@ printf '%s\\n' 'NETPLAN' | sed "s/MAC_PLACEHOLDER/$mac/" > /etc/netplan/99-aeris
 netplan generate
 netplan apply
 """.replace("NETPLAN", netplan)
-    cloud_init = {"bootcmd": [["sh", "-c", script]]}
+    root_login = "yes" if config["ALLOW_ROOT_SSH_LOGIN"] == "true" else "no"
+    password_auth = "yes" if config["ALLOW_PASSWORD_AUTH"] == "true" else "no"
+    cloud_init = {
+        "bootcmd": [["sh", "-c", script]],
+        # Preserve Katapult's unmodified root keys for the one-time admin copy.
+        # Root login is controlled by sshd, not cloud-init's forced-command key wrapper.
+        "disable_root": False,
+        "ssh_pwauth": config["ALLOW_PASSWORD_AUTH"] == "true",
+        "users": [{
+            "name": config["SUDO_USER"], "homedir": "/home/" + config["SUDO_USER"],
+            "shell": "/bin/bash", "groups": ["sudo"], "sudo": ["ALL=(ALL) NOPASSWD:ALL"],
+            "lock_passwd": True,
+        }],
+        "write_files": [{
+            "path": "/etc/ssh/sshd_config.d/00-aeris-access.conf",
+            "owner": "root:root", "permissions": "0600",
+            "content": f"Port {config['SSH_PORT']}\nPermitRootLogin {root_login}\n"
+                       f"PasswordAuthentication {password_auth}\nKbdInteractiveAuthentication no\n",
+        }, {
+            "path": "/usr/local/sbin/aeris-ssh-access.sh",
+            "owner": "root:root", "permissions": "0700",
+            "content": ssh_access_script(config),
+        }],
+        "runcmd": [["/usr/local/sbin/aeris-ssh-access.sh"]],
+    }
     if bootstrap is not None:
-        cloud_init["write_files"] = [{
+        cloud_init["write_files"].append({
             "path": "/usr/local/sbin/aeris-bootstrap.sh",
             "owner": "root:root",
             "permissions": "0700",
             "content": bootstrap_user_data(config, request, bootstrap),
-        }]
-        cloud_init["runcmd"] = [["/usr/local/sbin/aeris-bootstrap.sh"]]
+        })
+        cloud_init["runcmd"] = [["sh", "-c",
+                                "/usr/local/sbin/aeris-ssh-access.sh && /usr/local/sbin/aeris-bootstrap.sh"]]
     return "#cloud-config\n" + json.dumps(cloud_init) + "\n"
 
 
